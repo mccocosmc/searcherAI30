@@ -580,7 +580,7 @@
       const savedStore = {};
       let activeScreen = 'screenSearch', currentFilter = 'ALL', selectedSize = 'S', selectedPhotoCat = 'Верх';
       let photoGoalBuyout = true, feedCategory = 'all', feedIndex = 0, totalRendered = 0, uploadedPhotoName = '', lastSummaryText = '';
-      let searchSeq = 0;
+      let searchSeq = 0, activeSearchController = null, feedIsLoading = false, feedHasMore = true;
       const savedIds = new Set();
 
       try {
@@ -677,44 +677,22 @@
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
 
-      function normalizeWebItems(webItems, rawTrimmed) {
-        return (webItems || []).map((it, idx) => {
-          const p = getPhoto('sweatshirt');
-          const title = it.title || it.name || ('Находка ' + (idx + 1));
-          const url = it.url || it.link || 'https://www.google.com/search?q=' + encodeURIComponent(title);
-          const sourceLabel = it.source || 'Веб';
-          const priceText = it.priceText || (it.price ? formatRub(it.price) : 'Цена по запросу');
-          return {
-            id: 'web-' + idx + '-' + encodeURIComponent(url).slice(-12),
-            photoKey: 'sweatshirt',
-            image: it.image || p.img,
-            brand: sourceLabel.toUpperCase(),
-            name: title,
-            desc: it.snippet || (rawTrimmed ? 'Найдено по запросу «' + rawTrimmed + '»' : 'Находка из сети'),
-            priceText,
-            badge: sourceLabel,
-            sourceLabel,
-            sourceUrl: url
-          };
-        });
-      }
-
-      function renderLiveWebCards(webItems, rawTrimmed) {
-        const grid = document.getElementById('visualResultsGrid');
-        const titleEl = document.getElementById('visualSearchTitle');
-        const subEl = document.getElementById('visualSearchSub');
-        titleEl.textContent = 'Найдено в сети: ' + webItems.length;
-        subEl.textContent = 'Запрос «' + rawTrimmed + '»';
-        grid.innerHTML = webItems.slice(0, 6).map((item) => {
-          const p = getPhoto(item.photoKey);
+      function renderCardsIntoGrid(grid, list, badgeFallback) {
+        grid.innerHTML = list.map((item) => {
+          const p = getPhoto(item.photoKey || 'sweatshirt');
+          const imgSrc = item.image || p.img;
+          const priceText = item.priceText || (item.price ? formatRub(item.price) : 'Цена по запросу');
+          const badge = item.badge || item.source || badgeFallback;
+          const title = String(item.title || item.name || '');
+          const url = item.url || item.sourceUrl || '';
           return (
             '<article class="visual-card">' +
-              '<div class="visual-photo-box"><img src="' + item.image + '" onerror="this.src=\'' + p.fallback + '\'" alt="' + item.name.replace(/"/g, '&quot;') + '" /><span class="visual-tag">' + item.badge + '</span></div>' +
+              '<div class="visual-photo-box"><img src="' + imgSrc + '" onerror="this.src=\'' + p.fallback + '\'" alt="' + title.replace(/"/g, '&quot;') + '" /><span class="visual-tag">' + badge + '</span></div>' +
               '<div class="visual-body">' +
-                '<div><div class="visual-brand">' + item.brand + '</div><h3 class="visual-title">' + item.name + '</h3></div>' +
-                '<div><div class="visual-price">' + item.priceText + '</div><div class="visual-actions">' +
-                  '<button type="button" class="btn-dark" data-order-name="' + item.name.replace(/"/g, '&quot;') + '" data-order-price="' + item.priceText.replace(/"/g, '&quot;') + '">Выкуп</button>' +
-                  '<a class="btn-light" href="' + item.sourceUrl + '" target="_blank" rel="noopener">Открыть</a>' +
+                '<div><div class="visual-brand">' + (item.brand || badge) + '</div><h3 class="visual-title">' + title + '</h3></div>' +
+                '<div><div class="visual-price">' + priceText + '</div><div class="visual-actions">' +
+                  '<button type="button" class="btn-dark" data-order-name="' + title.replace(/"/g, '&quot;') + '" data-order-price="' + priceText.replace(/"/g, '&quot;') + '">Выкуп</button>' +
+                  (url ? '<a class="btn-light" href="' + url + '" target="_blank" rel="noopener">Открыть</a>' : '') +
                 '</div></div>' +
               '</div>' +
             '</article>'
@@ -724,20 +702,78 @@
 
       async function fetchWebSearch(queryText) {
         const seq = ++searchSeq;
+        if (activeSearchController) activeSearchController.abort();
+        const controller = new AbortController();
+        activeSearchController = controller;
+        const timeoutId = setTimeout(() => controller.abort(), 9000);
+
+        const grid = document.getElementById('visualResultsGrid');
+        const titleEl = document.getElementById('visualSearchTitle');
+        const subEl = document.getElementById('visualSearchSub');
+        const cardsListEl = document.getElementById('cardsList');
+
+        titleEl.textContent = 'Ищем «' + queryText + '»...';
+        subEl.textContent = 'Загрузка через Netlify Function';
+
         try {
-          const res = await fetch('/api/search?q=' + encodeURIComponent(queryText) + '&scope=' + encodeURIComponent(currentFilter));
-          if (!res.ok) return;
+          const res = await fetch(
+            '/.netlify/functions/search?q=' + encodeURIComponent(queryText) + '&scope=' + encodeURIComponent(currentFilter),
+            { signal: controller.signal }
+          );
+          if (!res.ok) throw new Error('HTTP ' + res.status);
           const data = await res.json();
           if (seq !== searchSeq) return;
-          const normalized = normalizeWebItems(data.items, queryText);
-          if (normalized.length) {
-            renderLiveWebCards(normalized, queryText);
+
+          const exact = Array.isArray(data.exact) ? data.exact : [];
+          const similar = Array.isArray(data.similar) ? data.similar : [];
+
+          if (data.degraded || (!exact.length && !similar.length)) {
+            grid.innerHTML = '';
+            cardsListEl.innerHTML = '';
+            titleEl.textContent = 'Точных совпадений нет';
+            subEl.textContent = data.degraded
+              ? 'Источник временно недоступен (degraded: true) — проверь SEARCH_API_URL / KEY'
+              : 'Причина: ' + (data.empty_reason || 'no_clean_matches');
             document.getElementById('insightPills').innerHTML =
-              '<span class="insight-tag">' + queryText.replace(/</g, '&lt;') + '</span>' +
-              '<span class="insight-tag">Живая выдача: ' + normalized.length + '</span>' +
-              '<span class="insight-tag">Источник: /api/search</span>';
+              '<span class="insight-tag">exact: 0</span><span class="insight-tag">similar: 0</span><span class="insight-tag">degraded: ' + Boolean(data.degraded) + '</span>';
+            return;
           }
-        } catch (err) {}
+
+          titleEl.textContent = exact.length ? 'Точные совпадения: ' + exact.length : 'Точных нет — похожие: ' + similar.length;
+          subEl.textContent = 'Отсортировано по цене ↑';
+          renderCardsIntoGrid(grid, (exact.length ? exact : similar).slice(0, 6), exact.length ? 'EXACT' : 'SIMILAR');
+
+          if (exact.length && similar.length) {
+            cardsListEl.innerHTML = similar.slice(0, 6).map((item) => (
+              '<article class="look-card">' +
+                '<img class="thumb-img" src="' + item.image + '" alt="' + item.title.replace(/"/g, '&quot;') + '" />' +
+                '<div class="look-body">' +
+                  '<div class="look-top"><h2 class="look-title">' + item.title + '</h2><span class="deal-badge">Похожее</span></div>' +
+                  '<p class="look-desc">' + item.brand + ' • ' + item.source + '</p>' +
+                  '<div class="price-row"><span class="look-price">' + item.priceText + '</span></div>' +
+                  '<div class="look-links"><a class="btn-light" href="' + item.url + '" target="_blank" rel="noopener">Открыть →</a></div>' +
+                '</div>' +
+              '</article>'
+            )).join('');
+          } else {
+            cardsListEl.innerHTML = '';
+          }
+
+          document.getElementById('insightPills').innerHTML =
+            '<span class="insight-tag">exact: ' + exact.length + '</span>' +
+            '<span class="insight-tag">similar: ' + similar.length + '</span>' +
+            '<span class="insight-tag">Источник: /.netlify/functions/search</span>';
+        } catch (err) {
+          if (err && err.name === 'AbortError' && seq !== searchSeq) return;
+          if (seq !== searchSeq) return;
+          grid.innerHTML = '';
+          cardsListEl.innerHTML = '';
+          titleEl.textContent = 'Поиск остановлен';
+          subEl.textContent = err && err.name === 'AbortError' ? 'Таймаут 9 сек' : 'Ошибка сети';
+        } finally {
+          clearTimeout(timeoutId);
+          if (activeSearchController === controller) activeSearchController = null;
+        }
       }
 
       function applySearchAndFilter() {
@@ -829,18 +865,36 @@
         return card;
       }
 
-      function appendMoreFeed(batchSize) {
-        const grid = document.getElementById('feedGrid');
-        let added = 0, guard = 0;
-        while (added < batchSize && guard < 160) {
-          const idx = feedIndex++, item = catalogItems[idx % catalogItems.length], dropNum = Math.floor(idx / catalogItems.length);
-          guard++;
-          if (feedCategory === 'all' || item.cat === feedCategory) { grid.appendChild(createFeedCard(item, dropNum, idx)); added++; totalRendered++; }
+      function appendMoreFeedSafe(batchSize) {
+        if (feedIsLoading || !feedHasMore) return;
+        feedIsLoading = true;
+        try {
+          const grid = document.getElementById('feedGrid');
+          let added = 0, guard = 0;
+          const maxTotal = 48;
+          while (added < batchSize && guard < 160 && totalRendered < maxTotal) {
+            const idx = feedIndex++, item = catalogItems[idx % catalogItems.length], dropNum = Math.floor(idx / catalogItems.length);
+            guard++;
+            if (feedCategory === 'all' || item.cat === feedCategory) { grid.appendChild(createFeedCard(item, dropNum, idx)); added++; totalRendered++; }
+          }
+          if (totalRendered >= maxTotal || added === 0) {
+            feedHasMore = false;
+            const sentinel = document.getElementById('infiniteSentinel');
+            if (sentinel) sentinel.textContent = 'Показаны все доступные позиции (' + totalRendered + ').';
+          }
+          document.getElementById('feedCounter').textContent = 'Показано: ' + totalRendered + ' вещей';
+        } finally {
+          feedIsLoading = false;
         }
-        document.getElementById('feedCounter').textContent = 'Показано: ' + totalRendered + ' вещей';
       }
 
-      function resetAndFillFeed() { document.getElementById('feedGrid').innerHTML = ''; feedIndex = 0; totalRendered = 0; appendMoreFeed(12); }
+      function resetAndFillFeed() {
+        document.getElementById('feedGrid').innerHTML = '';
+        feedIndex = 0; totalRendered = 0; feedIsLoading = false; feedHasMore = true;
+        const sentinel = document.getElementById('infiniteSentinel');
+        if (sentinel) sentinel.textContent = 'Листай вниз — подгружаем новые позиции из каталога...';
+        appendMoreFeedSafe(12);
+      }
       function openOrder(name, price) { document.getElementById('orderItemName').textContent = name; document.getElementById('orderItemPrice').textContent = price; document.getElementById('receiptBox').classList.remove('active'); document.getElementById('orderDrawer').classList.add('open'); }
 
       function sendCopilot(text) {
@@ -953,7 +1007,7 @@
         if (orderBtn) openOrder(orderBtn.getAttribute('data-order-name'), orderBtn.getAttribute('data-order-price'));
       });
       window.addEventListener('scroll', () => {
-        if (activeScreen === 'screenFeed' && window.innerHeight + window.scrollY >= document.body.offsetHeight - 520) appendMoreFeed(8);
+        if (activeScreen === 'screenFeed' && window.innerHeight + window.scrollY >= document.body.offsetHeight - 520) appendMoreFeedSafe(8);
       });
 
       [['capImg1', 'cardigan'], ['capImg2', 'sweatshirt'], ['capImg3', 'sneakers']].forEach(([id, k]) => {
